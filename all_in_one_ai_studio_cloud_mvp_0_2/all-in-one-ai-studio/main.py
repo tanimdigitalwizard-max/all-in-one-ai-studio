@@ -68,6 +68,22 @@ def init_database():
             )
         """)
         conn.execute("CREATE INDEX IF NOT EXISTS users_email_idx ON users (LOWER(email))")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS usage_events (
+                id BIGSERIAL PRIMARY KEY,
+                user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                model TEXT NOT NULL
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS usage_events_user_date_idx ON usage_events (user_id, created_at)")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS usage_settings (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                daily_limit INTEGER NOT NULL DEFAULT 20 CHECK (daily_limit BETWEEN 1 AND 10000)
+            )
+        """)
+        conn.execute("INSERT INTO usage_settings (id, daily_limit) VALUES (1, 20) ON CONFLICT (id) DO NOTHING")
         conn.commit()
 
 
@@ -131,6 +147,10 @@ class OwnerSetupRequest(AuthRequest):
 class OwnerClaimRequest(BaseModel):
     email: str = Field(min_length=5, max_length=254)
     setup_secret: str = Field(min_length=1, max_length=256)
+
+
+class UsageSettingsRequest(BaseModel):
+    daily_limit: int = Field(ge=1, le=10000)
 
 
 class ChatRequest(BaseModel):
@@ -287,6 +307,30 @@ async def admin_users(request: Request):
     return {"users": [{"id": r[0], "email": r[1], "role": r[2], "created_at": r[3].isoformat()} for r in rows]}
 
 
+@app.get("/api/admin/usage-settings")
+async def get_usage_settings(request: Request):
+    user = current_user(request)
+    if user["role"] != "owner":
+        raise HTTPException(status_code=403, detail="Owner access required.")
+    with db_connect() as conn:
+        row = conn.execute("SELECT daily_limit FROM usage_settings WHERE id=1").fetchone()
+    return {"daily_limit": row[0] if row else 20, "owner_unlimited": True}
+
+
+@app.put("/api/admin/usage-settings")
+async def update_usage_settings(payload: UsageSettingsRequest, request: Request):
+    user = current_user(request)
+    if user["role"] != "owner":
+        raise HTTPException(status_code=403, detail="Owner access required.")
+    with db_connect() as conn:
+        conn.execute(
+            "INSERT INTO usage_settings (id, daily_limit) VALUES (1, %s) ON CONFLICT (id) DO UPDATE SET daily_limit=EXCLUDED.daily_limit",
+            (payload.daily_limit,),
+        )
+        conn.commit()
+    return {"success": True, "daily_limit": payload.daily_limit, "owner_unlimited": True}
+
+
 @app.post("/api/upload")
 async def upload_document(request: Request, file: UploadFile = File(...)):
     current_user(request)
@@ -337,6 +381,16 @@ async def upload_document(request: Request, file: UploadFile = File(...)):
 @app.post("/api/chat")
 async def chat(payload: ChatRequest, request: Request, x_access_code: Optional[str] = Header(default=None)):
     user = current_user(request)
+    if user["role"] != "owner":
+        with db_connect() as conn:
+            setting = conn.execute("SELECT daily_limit FROM usage_settings WHERE id=1").fetchone()
+            daily_limit = setting[0] if setting else 20
+            used = conn.execute(
+                "SELECT COUNT(*) FROM usage_events WHERE user_id=%s AND created_at >= date_trunc('day', NOW())",
+                (user["id"],),
+            ).fetchone()[0]
+        if used >= daily_limit:
+            raise HTTPException(status_code=429, detail=f"Daily message limit reached ({daily_limit}). Try again tomorrow.")
     required_code = os.getenv("APP_ACCESS_CODE")
     if required_code and x_access_code != required_code:
         raise HTTPException(status_code=401, detail="Invalid access code")
@@ -369,6 +423,10 @@ async def chat(payload: ChatRequest, request: Request, x_access_code: Optional[s
                 detail = "AI provider request failed"
             raise HTTPException(status_code=502, detail=detail)
         data = response.json()
+        if user["role"] != "owner":
+            with db_connect() as conn:
+                conn.execute("INSERT INTO usage_events (user_id, model) VALUES (%s, %s)", (user["id"], payload.model))
+                conn.commit()
         return {"reply": data["choices"][0]["message"]["content"], "model": payload.model, "owner": user["role"] == "owner"}
     except httpx.TimeoutException:
         raise HTTPException(status_code=504, detail="The AI service took too long. Please try again.")
