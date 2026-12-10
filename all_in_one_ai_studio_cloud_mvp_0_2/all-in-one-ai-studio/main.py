@@ -128,6 +128,11 @@ class OwnerSetupRequest(AuthRequest):
     setup_secret: str = Field(min_length=1, max_length=256)
 
 
+class OwnerClaimRequest(BaseModel):
+    email: str = Field(min_length=5, max_length=254)
+    setup_secret: str = Field(min_length=1, max_length=256)
+
+
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=20000)
     model: str = "openai/gpt-oss-120b"
@@ -213,7 +218,7 @@ async def setup_owner(payload: OwnerSetupRequest, response: Response):
 
 
 @app.post("/api/auth/claim-owner")
-async def claim_owner(request: Request, payload: OwnerSetupRequest):
+async def claim_owner(request: Request, payload: OwnerClaimRequest):
     user = current_user(request)
     expected_email = os.getenv("OWNER_EMAIL", "tanimdigitalwizard@gmail.com").strip().lower()
     setup_secret = os.getenv("OWNER_SETUP_SECRET", "")
