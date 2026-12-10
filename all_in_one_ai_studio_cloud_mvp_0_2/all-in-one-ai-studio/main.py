@@ -175,7 +175,10 @@ async def auth_status(request: Request):
     owner_email = os.getenv("OWNER_EMAIL", "tanimdigitalwizard@gmail.com").strip().lower()
     try:
         user = current_user(request)
-        return {"authenticated": True, "user": user, "owner_setup_required": False}
+        with db_connect() as conn:
+            owner = conn.execute("SELECT id FROM users WHERE role='owner' LIMIT 1").fetchone()
+        claim_available = owner is None and user["email"].strip().lower() == owner_email and bool(os.getenv("OWNER_SETUP_SECRET"))
+        return {"authenticated": True, "user": user, "owner_setup_required": False, "owner_claim_available": claim_available}
     except HTTPException:
         with db_connect() as conn:
             owner = conn.execute("SELECT id FROM users WHERE role='owner' LIMIT 1").fetchone()
@@ -206,6 +209,27 @@ async def setup_owner(payload: OwnerSetupRequest, response: Response):
         ).fetchone()
         conn.commit()
     issue_session(response, row[0])
+    return {"success": True, "user": {"id": row[0], "email": row[1], "role": row[2]}}
+
+
+@app.post("/api/auth/claim-owner")
+async def claim_owner(request: Request, payload: OwnerSetupRequest):
+    user = current_user(request)
+    expected_email = os.getenv("OWNER_EMAIL", "tanimdigitalwizard@gmail.com").strip().lower()
+    setup_secret = os.getenv("OWNER_SETUP_SECRET", "")
+    if not setup_secret:
+        raise HTTPException(status_code=503, detail="Owner setup is not configured in hosting settings.")
+    if user["email"].strip().lower() != expected_email or payload.email.strip().lower() != expected_email:
+        raise HTTPException(status_code=403, detail="This signed-in account is not the configured owner email.")
+    if not hmac.compare_digest(payload.setup_secret, setup_secret):
+        raise HTTPException(status_code=403, detail="Invalid owner setup secret.")
+    with db_connect() as conn:
+        existing = conn.execute("SELECT id FROM users WHERE role='owner' LIMIT 1").fetchone()
+        if existing:
+            raise HTTPException(status_code=409, detail="An owner account already exists.")
+        conn.execute("UPDATE users SET role='owner' WHERE id=%s AND LOWER(email)=%s", (user["id"], expected_email))
+        conn.commit()
+        row = conn.execute("SELECT id, email, role FROM users WHERE id=%s", (user["id"],)).fetchone()
     return {"success": True, "user": {"id": row[0], "email": row[1], "role": row[2]}}
 
 
